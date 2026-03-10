@@ -13,6 +13,7 @@ import re
 import secrets
 import shlex
 import stat
+import sys
 import tempfile
 import typing as t
 
@@ -22,7 +23,7 @@ from collections.abc import Callable, Sequence
 from ansible import constants as C
 from ansible._internal._errors import _captured, _error_utils
 from ansible.errors import AnsibleError, AnsibleConnectionFailure, AnsibleActionSkip, AnsibleActionFail, AnsibleAuthenticationFailure
-from ansible.executor.module_common import modify_module, _BuiltModule
+from ansible.executor.module_common import modify_module, _BuiltModule, _get_ansible_module_fqn, NEW_STYLE_PYTHON_MODULE_RE
 from ansible.executor.interpreter_discovery import discover_interpreter, InterpreterDiscoveryRequiredError
 from ansible.module_utils._internal import _traceback
 from ansible.module_utils.common.arg_spec import ArgumentSpecValidator
@@ -1006,6 +1007,126 @@ class ActionBase(ABC, _AnsiblePluginInfoMixin):
 
         module_args['_ansible_tracebacks_for'] = _traceback.traceback_for()
 
+    def _try_in_process_execution(self, module_name, module_args, task_vars):
+        """
+        Execute a module in the controller process without spawning a subprocess
+        or building AnsiballZ.  Returns the parsed result dict on success, or
+        None if the module is not eligible (falls back to normal path).
+
+        WARNING: This is speculative/experimental.  There is no module isolation —
+        a misbehaving module can corrupt controller state.
+        """
+        import runpy
+
+        # Find the module file
+        for mod_type in self._connection.module_implementation_preferences:
+            ctx = self._shared_loader_obj.module_loader.find_plugin_with_context(
+                module_name, mod_type, collection_list=self._task.collections)
+            module_path = ctx.plugin_resolved_path
+            if module_path:
+                break
+        else:
+            return None
+
+        if not module_path.endswith('.py'):
+            return None
+
+        try:
+            with open(module_path, 'rb') as f:
+                b_module_data = f.read()
+        except OSError:
+            return None
+
+        if not NEW_STYLE_PYTHON_MODULE_RE.search(b_module_data):
+            return None
+
+        # Resolve the module FQN for runpy
+        try:
+            module_fqn = _get_ansible_module_fqn(module_path)
+        except ValueError:
+            module_fqn = 'ansible.legacy.%s' % resource_from_fqcr(module_name)
+
+        # Serialize module args
+        profile = 'legacy'
+        encoder = get_module_encoder(profile, Direction.CONTROLLER_TO_MODULE)
+        params = dict(ANSIBLE_MODULE_ARGS=module_args)
+        try:
+            args_json = json.dumps(params, cls=encoder)
+        except TypeError:
+            return None
+
+        # Set up the module's args globals (same mechanism as the remote loader)
+        from ansible.module_utils import basic
+        basic._ANSIBLE_ARGS = to_bytes(args_json)
+        basic._ANSIBLE_PROFILE = profile
+
+        display.vvv("In-process execution: %s (fqn=%s)" % (module_name, module_fqn))
+
+        # Monkey-patch AnsibleModule to capture the result dict directly
+        # instead of printing JSON to stdout and calling sys.exit().
+        # Use a mutable container to pass the result out of the patched methods,
+        # avoiding custom exception classes that might cause issues in workers.
+        from ansible.module_utils import basic as _basic_mod
+        import importlib
+
+        _orig_exit_json = _basic_mod.AnsibleModule.exit_json
+        _orig_fail_json = _basic_mod.AnsibleModule.fail_json
+        _captured_result = [None]
+
+        def _patched_exit_json(self_mod, **kwargs):
+            _captured_result[0] = kwargs
+            raise SystemExit(0)
+
+        def _patched_fail_json(self_mod, **kwargs):
+            kwargs['failed'] = True
+            _captured_result[0] = kwargs
+            raise SystemExit(1)
+
+        _basic_mod.AnsibleModule.exit_json = _patched_exit_json
+        _basic_mod.AnsibleModule.fail_json = _patched_fail_json
+
+        data = {}
+        try:
+            mod = importlib.import_module(module_fqn)
+            mod.main()
+        except SystemExit:
+            if _captured_result[0] is not None:
+                data = _captured_result[0]
+            else:
+                data = dict(failed=True, msg='Module exited without calling exit_json/fail_json')
+        except Exception as e:
+            data = dict(failed=True, msg='MODULE FAILURE: %s' % str(e))
+        finally:
+            _basic_mod.AnsibleModule.exit_json = _orig_exit_json
+            _basic_mod.AnsibleModule.fail_json = _orig_fail_json
+
+        data['_ansible_parsed'] = True
+
+        if data.pop("_ansible_suppress_tmpdir_delete", False):
+            self._cleanup_remote_tmp = False
+
+        if 'results' in data and (not isinstance(data['results'], Sequence) or isinstance(data['results'], str)):
+            data['ansible_module_results'] = data['results']
+            del data['results']
+            display.warning("Found internal 'results' key in module return, renamed to 'ansible_module_results'.")
+
+        remove_internal_keys(data)
+
+        if 'stdout' in data and 'stdout_lines' not in data:
+            txt = data.get('stdout', None) or u''
+            data['stdout_lines'] = txt.splitlines()
+        if 'stderr' in data and 'stderr_lines' not in data:
+            txt = data.get('stderr', None) or u''
+            data['stderr_lines'] = txt.splitlines()
+
+        if self._discovered_interpreter_key:
+            if data.get('ansible_facts') is None:
+                data['ansible_facts'] = {}
+            data['ansible_facts'][self._discovered_interpreter_key] = self._discovered_interpreter
+
+        display.debug("done with in-process _execute_module (%s, %s)" % (module_name, module_args))
+        return data
+
     def _execute_module(self, module_name=None, module_args=None, tmp=None, task_vars=None, persist_files=False, delete_remote_tmp=None, wrap_async=False,
                         ignore_unknown_opts: bool = False):
         """
@@ -1044,6 +1165,16 @@ class ActionBase(ABC, _AnsiblePluginInfoMixin):
             module_args = self._task.args
 
         self._update_module_args(module_name, module_args, task_vars, ignore_unknown_opts=ignore_unknown_opts)
+
+        # In-process execution: skip AnsiballZ and subprocess entirely for
+        # local connections running new-style Python modules.
+        if (getattr(self._connection, 'transport', None) == 'local'
+                and not wrap_async
+                and not self._task.async_val
+                and not C.DEFAULT_KEEP_REMOTE_FILES):
+            direct_result = self._try_in_process_execution(module_name, module_args, task_vars)
+            if direct_result is not None:
+                return direct_result
 
         remove_async_dir = None
         if wrap_async or self._task.async_val:
